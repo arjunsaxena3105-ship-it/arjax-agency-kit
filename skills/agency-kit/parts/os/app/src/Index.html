@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <base target="_top">
+  <meta charset="utf-8">
+  <title>Agency OS</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;800;900&display=swap">
+  <?!= include('Styles') ?>
+</head>
+<body>
+  <div id="app"><p class="boot">Opening…</p></div>
+  <dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+  <div id="toasts" role="status" aria-live="polite"></div>
+  <div id="tip" role="presentation" hidden></div>
+  <?!= include('App') ?>
+</body>
+</html>

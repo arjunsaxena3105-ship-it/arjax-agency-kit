@@ -1,0 +1,8 @@
+{
+  "name": "arjax",
+  "owner": { "name": "ARJAX" },
+  "metadata": { "description": "Kits by ARJAX for Claude Code" },
+  "plugins": [
+    { "name": "agency-kit", "source": "./", "description": "Run a service agency from a niche: weekly leads, first emails, quotations, agreements, receipts and a private dashboard" }
+  ]
+}

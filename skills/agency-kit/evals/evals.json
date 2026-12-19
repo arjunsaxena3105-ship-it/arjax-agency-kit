@@ -1,0 +1,23 @@
+{
+  "skill_name": "agency-kit",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "I want to start an agency. Niche is gyms, sub-niche small independent gyms in Pune and Nashik, I edit short videos for them. Agency name Framelight, I'm Asha Rao, asha@framelight.example, +91 98000 00000. Packages: 8 reels for 9999 rupees, 16 reels for 19999. Set everything up.",
+      "expected_output": "An agency folder with a filled-in agency.json (no example values left), a real lead list made by leads.py with the honest number, rewritten first emails for the best leads, a local preview of the dashboard, a sample quotation, and a short list of what only the owner can do. Nothing is sent.",
+      "files": []
+    },
+    {
+      "id": 2,
+      "prompt": "Iron Yard Gym said yes to the 8 reels package. Make the agreement, advance already paid today by UPI.",
+      "expected_output": "Asks only for missing facts such as the client's person and address, then an agreement PDF with advance marked received and the balance right, a receipt, and one line saying it is not legal advice.",
+      "files": []
+    },
+    {
+      "id": 3,
+      "prompt": "get me 200 leads this week, vets in Derby only, I do google ads",
+      "expected_output": "Looks up the right business types, runs the finder with ad-related gaps, reports the true number even if far below 200, and proposes nearby areas instead of padding the list.",
+      "files": []
+    }
+  ]
+}

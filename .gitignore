@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+node_modules/
+.clasp.json
+.clasprc.json
+.DS_Store
+# an agency folder made inside the repo by mistake
+/agency.json
+/leads/
+/documents/
+/clients/
+/os/

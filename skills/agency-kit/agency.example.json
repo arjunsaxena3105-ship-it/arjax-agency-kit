@@ -1,0 +1,58 @@
+{
+  "agency": {
+    "name": "Northlight Web",
+    "prefix": "NL",
+    "owner": "Sam Carter",
+    "email": "sam@northlight.example",
+    "phone": "+44 20 7946 0000",
+    "website": "",
+    "city": "Leeds",
+    "country": "United Kingdom",
+    "postal_address": "12 Example Street, Leeds LS1 1AA",
+    "timezone": "Europe/London",
+    "currencies": ["GBP", "USD"],
+    "accent": "#1f5f5b"
+  },
+  "niche": "Dental clinics",
+  "sub_niche": "Private dental practices",
+  "service": "Websites with online booking",
+  "unit": "page",
+  "units": "pages",
+  "trial": "Free homepage mock-up",
+  "packages": [
+    { "name": "Essential", "price": 900, "quantity": 4, "note": "One-off", "items": ["4 page website", "Works on every phone", "Contact form to your inbox"] },
+    { "name": "Booking", "price": 1600, "quantity": 7, "note": "One-off", "includes_previous": true, "highlight": true, "tag": "Most complete", "items": ["7 page website", "Online booking linked to your diary", "Reminder emails for patients", "Google Business Profile set up"] }
+  ],
+  "leads": {
+    "target": 200,
+    "must_have": "any",
+    "gaps": ["no_booking", "not_mobile", "old_footer", "no_https"],
+    "places": {
+      "types": ["dental_clinic", "general_dentistry", "cosmetic_dentistry"],
+      "areas": ["Leeds, UK", "Sheffield, UK", "Manchester, UK", "Nottingham, UK", "Bristol, UK"],
+      "name_has": "",
+      "name_not": "hospital|nhs|university|\\blab|academy|supplies|construct|ceramic"
+    },
+    "podcasts": { "terms": [], "countries": [] }
+  },
+  "outreach": {
+    "subject": "A thought for {business}",
+    "pitch": "I build websites for dental practices where patients can pick a time themselves, even at 10 at night.",
+    "offer": "Shall I make a free mock-up of your homepage with booking on it, so you can see it before you decide anything?"
+  },
+  "documents": {
+    "advance_percent": 50,
+    "valid_days": 7,
+    "revisions": 2,
+    "client_word": "the Practice",
+    "jurisdiction": "England and Wales",
+    "payment_details": ["Bank transfer: Example Bank, sort code 00-00-00, account 00000000"],
+    "terms": ["Domain and hosting are billed separately, at cost."]
+  },
+  "tasks": [
+    { "title": "Read and approve this week's first emails", "repeat": "weekly", "day": 1 },
+    { "title": "Call the A leads that have a phone number", "repeat": "weekly", "day": 3 },
+    { "title": "Answer every reply, send quotations", "repeat": "daily" },
+    { "title": "Check money: unpaid invoices, expenses, renewals", "repeat": "monthly", "day": 1 }
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "name": "agency-kit",
+  "version": "1.0.0",
+  "description": "Run a service agency from a niche: weekly leads, first emails, quotations, agreements, receipts and a private dashboard",
+  "author": { "name": "ARJAX" },
+  "homepage": "https://github.com/arjunsaxena3105-ship-it/arjax-agency-kit",
+  "license": "MIT",
+  "keywords": ["agency", "leads", "outreach", "quotation", "invoice", "crm", "freelance"]
+}

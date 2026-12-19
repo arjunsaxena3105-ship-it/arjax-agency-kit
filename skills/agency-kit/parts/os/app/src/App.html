@@ -1,0 +1,656 @@
+<script>
+(function () {
+'use strict';
+
+var S = null, view = 'Home', leadFilter = { stage: '', q: '' }, orderFilter = 'Open', loadedAt = 0;
+var VIEWS = ['Home', 'Pipeline', 'Orders', 'Money', 'Settings'];
+var STAGES = ['Contacted', 'Replied', 'Meeting', 'Trial', 'Client'];
+var $ = function (id) { return document.getElementById(id); };
+
+// ---------- building blocks: everything goes in as text, never as HTML ----------
+
+function h(tag, attrs) {
+  var el = document.createElement(tag), kids = [].slice.call(arguments, 2);
+  Object.keys(attrs || {}).forEach(function (k) {
+    var v = attrs[k];
+    if (v === null || v === undefined || v === false) return;
+    if (k.slice(0, 2) === 'on') el.addEventListener(k.slice(2), v);
+    else if (k === 'value') el.value = v;
+    else el.setAttribute(k, v === true ? '' : v);
+  });
+  add(el, kids);
+  return el;
+}
+function add(el, kids) {
+  kids.forEach(function (k) {
+    if (Array.isArray(k)) add(el, k);
+    else if (k !== null && k !== undefined && k !== false) el.appendChild(k.nodeType ? k : document.createTextNode(String(k)));
+  });
+}
+function svg(tag, attrs, text) {
+  var el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  Object.keys(attrs || {}).forEach(function (k) { el.setAttribute(k, attrs[k]); });
+  if (text !== undefined) el.textContent = text;
+  return el;
+}
+function link(url, label) {
+  return /^https:\/\//i.test(url || '') ? h('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, label) : null;
+}
+function btn(label, onclick, cls) { return h('button', { type: 'button', class: 'btn ' + (cls || ''), onclick: onclick }, label); }
+
+function sign(currency) {
+  return new Intl.NumberFormat('en', { style: 'currency', currency: currency || base(), currencyDisplay: 'narrowSymbol' }).formatToParts(0).filter(function (p) { return p.type === 'currency'; })[0].value;
+}
+function base() { return S.agency.currencies[0]; }
+function cash(n, currency, exact) {
+  var digits = exact || n % 1 ? 2 : 0;
+  return (n < 0 ? '−' : '') + sign(currency) +
+    Math.abs(Number(n) || 0).toLocaleString((currency || base()) === 'INR' ? 'en-IN' : 'en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+}
+function work(n) { return n + ' ' + (Number(n) === 1 ? S.agency.unit : S.agency.units); }
+function cap(text) { return text.charAt(0).toUpperCase() + text.slice(1); }
+// Headline figures drop the cents; tables keep them.
+function big(n, currency) { return cash(Math.round(n), currency); }
+function day(s) {
+  if (!/^\d{4}-\d\d-\d\d/.test(s || '')) return s || '';
+  return new Date(s.slice(0, 10) + 'T00:00:00Z').toLocaleDateString('en-IN', { day: 'numeric', month: 'short', timeZone: 'UTC' }) + s.slice(10);
+}
+function month(s) { return new Date(s + '-01T00:00:00Z').toLocaleDateString('en-IN', { month: 'short', year: 'numeric', timeZone: 'UTC' }); }
+function plural(n, one, many) { return n + ' ' + (n === 1 ? one : many || one + 's'); }
+function clientOf(order) { return S.clients.filter(function (c) { return c.id === order.client_id; })[0] || { name: 'Unknown client', business: '', email: '' }; }
+function who(c) { return c.business || c.name; }
+function orderById(id) { return S.orders.filter(function (o) { return o.id === id; })[0]; }
+function isPreview() { return S.settings.mode !== 'live' || S.settings.send_to_clients !== 'ON'; }
+function status(s) {
+  var cls = { 'Paid': 'good', 'Part-paid': 'wait', 'Invoiced': 'wait', 'Trial': 'go', 'Refunded': 'bad' }[s] || '';
+  return h('span', { class: 'status ' + cls }, s);
+}
+
+// ---------- server ----------
+
+function call(name, payload) {
+  return new Promise(function (resolve, reject) {
+    google.script.run
+      .withSuccessHandler(function (json) {
+        var r = JSON.parse(json);
+        if (r.ok) {
+          if (r.state) { S = r.state; loadedAt = Date.now(); r.data.fresh = true; }
+          return resolve(r.data);
+        }
+        var e = new Error(r.error);
+        e.code = r.code;
+        reject(e);
+      })
+      .withFailureHandler(function () { reject(new Error('Could not reach Google. Check your connection and try again.')); })
+      .api(name, JSON.stringify(payload || {}));
+  });
+}
+function refresh() {
+  return call('getState').then(function (s) { S = s; loadedAt = Date.now(); render(); });
+}
+// Actions already bring the new numbers along; ask again only if they didn't.
+function update(r) {
+  if (!r.fresh) return refresh();
+  render();
+  return Promise.resolve();
+}
+function toast(text, bad) {
+  var t = h('div', { class: 'toast' + (bad ? ' bad' : '') }, text);
+  $('toasts').appendChild(t);
+  setTimeout(function () { t.remove(); }, bad || text.length > 80 ? 9000 : 4500);
+}
+
+// ---------- dialogs ----------
+
+function open(title, body) {
+  var d = $('dialog');
+  d.replaceChildren(
+    h('div', { class: 'head' }, h('h2', { id: 'dialog-title' }, title), btn('Close', function () { d.close(); }, 'mini')), body);
+  if (!d.open) d.showModal();
+  d.scrollTop = 0;
+}
+
+// fields: [{name, label, type, value, options, hint, required, half}]
+function field(f) {
+  var input, a = { name: f.name, required: f.required, value: f.value == null ? '' : f.value, oninput: f.oninput };
+  if (f.options) {
+    input = h('select', { name: f.name, onchange: f.oninput }, f.options.map(function (o) { return h('option', { value: o.value === undefined ? o : o.value }, o.label || o); }));
+    if (f.value != null) input.value = f.value;
+  } else if (f.type === 'textarea') input = h('textarea', a);
+  else {
+    a.type = f.type || 'text';
+    if (f.type === 'number') { a.step = f.step || 'any'; a.min = f.min; a.inputmode = 'decimal'; }
+    if (f.max) a.max = f.max;
+    if (f.type === 'password') a.autocomplete = 'off';
+    input = h('input', a);
+  }
+  return h('label', { 'data-field': f.name }, f.label, input, f.hint && h('span', { class: 'hint' }, f.hint));
+}
+function form(fields, submitLabel, onSubmit, opts) {
+  opts = opts || {};
+  var problem = h('p', { class: 'problem', role: 'alert' }), go = h('button', { class: 'btn ' + (opts.danger ? 'danger' : 'main'), type: 'submit' }, submitLabel);
+  var el = h('form', {
+    class: 'form', onsubmit: function (e) {
+      e.preventDefault();
+      if (go.disabled) return;
+      var data = {};
+      new FormData(el).forEach(function (v, k) { data[k] = v; });
+      problem.textContent = '';
+      go.disabled = true;
+      go.textContent = 'Working…';
+      onSubmit(data).catch(function (err) { problem.textContent = err.message; if (opts.onError) opts.onError(err); })
+        .then(function () { go.disabled = false; go.textContent = submitLabel; });
+    }
+  }, opts.intro && h('p', { class: 'muted' }, opts.intro), fields.filter(Boolean).map(function (f) {
+    return f.nodeType ? f : Array.isArray(f) ? h('div', { class: 'grid2' }, f.map(field)) : field(f);
+  }), problem, h('div', { class: 'btns' }, go, opts.extra));
+  return el;
+}
+// Runs an action, closes the dialog, shows what happened, reloads the numbers.
+function act(name, payload, done) {
+  var mine = $('dialog').open && $('dialog').firstChild;
+  return call(name, payload).then(function (r) {
+    // Only close the dialog this came from, not one opened since.
+    if (mine && $('dialog').firstChild === mine) $('dialog').close();
+    toast(typeof done === 'function' ? done(r) : done);
+    if (r.warning) toast(r.warning, true);
+    return update(r).catch(function (e) { toast(e.message, true); });
+  });
+}
+function confirmBox(title, text, label, run, danger) {
+  open(title, form([], label, run, { intro: text, danger: danger }));
+}
+
+// ---------- order dialogs ----------
+
+function newOrder(pre) {
+  pre = pre || {};
+  var packs = S.settings.packages.split('\n').map(function (l) { var p = l.split('|'); return { name: p[0].trim(), quantity: (p[1] || '').trim() }; }).filter(function (p) { return p.name; });
+  var f, set = function (name, v) { f.elements[name].value = v; };
+  var used = S.leads.filter(function (l) { return l.status !== 'New'; });
+  var rank = function (l) { return -['New'].concat(STAGES).indexOf(l.stage); };
+  used.sort(function (a, b) { return rank(a) - rank(b); });
+  var pick = function (id) {
+    var l = S.leads.filter(function (x) { return x.id === id; })[0];
+    if (!l) { set('lead_id', ''); return; }
+    ['name', 'business', 'email', 'country'].forEach(function (k) { set(k, l[k]); });
+    if (!l.name) set('name', l.business);
+    set('lead_id', l.id); set('source', 'Outreach'); set('phone', l.phone);
+  };
+  var kind = function () {
+    var trial = f.elements.type.value === 'Trial';
+    ['amount', 'dueNow', 'currency', 'period'].forEach(function (n) { f.querySelector('[data-field="' + n + '"]').hidden = trial; });
+    f.elements.amount.required = !trial;
+    if (trial) { set('package', S.agency.trial); set('quantity', 1); set('period', ''); }
+    else if (f.elements.package.value === S.agency.trial) { set('package', ''); set('quantity', ''); }
+  };
+  f = form([
+    { name: 'type', label: 'What is this?', options: [{ value: 'Paid work', label: 'Paid order' }, { value: 'Trial', label: S.agency.trial }], value: pre.type || 'Paid work', oninput: function () { kind(); } },
+    { name: 'lead', label: 'Fill in from a lead', options: [{ value: '', label: 'Not from a lead' }].concat(used.map(function (l) { return { value: l.id, label: l.business + ' (' + l.stage + ')' }; })), value: pre.leadId || '', oninput: function (e) { pick(e.target.value); } },
+    [{ name: 'name', label: 'Client name', required: true }, { name: 'business', label: 'Business' }],
+    [{ name: 'email', label: 'Email for invoice and receipts', type: 'email', required: true }, { name: 'phone', label: 'Phone (optional)', type: 'tel' }],
+    [{ name: 'country', label: 'Country' }, { name: 'source', label: 'Where they came from', options: ['Outreach', 'Instagram', 'Referral', 'Walk-in', 'Other'], value: 'Other' }],
+    h('datalist', { id: 'packs' }, packs.map(function (p) { return h('option', { value: p.name }); })),
+    [{ name: 'package', label: 'Package or work', required: true, oninput: function (e) {
+      var p = packs.filter(function (x) { return x.name === e.target.value; })[0];
+      if (p && p.quantity) set('quantity', p.quantity);
+    } }, { name: 'quantity', label: cap(S.agency.units) + ' promised', type: 'number', step: 1, min: 0, required: true }],
+    [{ name: 'amount', label: 'Order total', type: 'number', min: 0 }, { name: 'currency', label: 'Currency', options: S.agency.currencies }],
+    [{ name: 'dueNow', label: 'Ask for now', type: 'number', min: 0, hint: 'Leave empty for the full amount' }, { name: 'period', label: 'Month, if it repeats', type: 'month' }],
+    { name: 'notes', label: 'Notes for yourself' },
+    h('input', { type: 'hidden', name: 'lead_id' })
+  ], 'Create order', function (d) {
+    return call('createOrder', {
+      type: d.type, package: d.package, quantity: d.quantity, amount: d.amount, dueNow: d.dueNow, currency: d.currency, period: d.period, notes: d.notes,
+      client: { name: d.name, business: d.business, email: d.email, phone: d.phone, country: d.country, source: d.source, lead_id: d.lead_id }
+    }).then(function (r) {
+      toast('Order ' + r.orderId + ' created');
+      return update(r).then(function () { showOrder(r.orderId); });
+    });
+  });
+  f.elements.package.setAttribute('list', 'packs');
+  open('New order', f);
+  if (pre.leadId) pick(pre.leadId);
+  kind();
+}
+
+function showOrder(id) {
+  var o = orderById(id), c = clientOf(o);
+  var pays = S.payments.filter(function (p) { return p.order_id === id; }), dels = S.deliveries.filter(function (d) { return d.order_id === id; });
+  var live = ['Cancelled', 'Refunded'].indexOf(o.status) < 0, paidWork = o.type !== 'Trial';
+  var acts = [];
+  if (paidWork && live && o.balance > 0) {
+    acts.push(btn(o.received > 0 ? 'Request balance' : o.status === 'Draft' ? 'Send invoice' : 'Send invoice again', function () { invoice(o); }, 'main'));
+    acts.push(btn('Mark paid', function () { markPaid(o); }));
+  }
+  if (live) acts.push(btn('Log a delivery', function () { deliver(o); }, paidWork && o.balance > 0 ? '' : 'main'));
+  if (paidWork && live && o.period && !S.orders.some(function (n) { return n.renewed_from === id && n.status !== 'Cancelled'; }))
+    acts.push(btn('Renew', function () { confirmBox('Renew ' + id, 'This creates a draft for next month with the same package and price. Nothing is sent yet.', 'Create next month', function () { return act('renewOrder', { orderId: id }, function (r) { return 'Order ' + r.orderId + ' created'; }); }); }));
+  if (live && o.received > 0) acts.push(btn('Refund', function () { refund(o); }, 'danger'));
+  if (live && o.received <= 0) acts.push(btn('Cancel order', function () { confirmBox('Cancel ' + id + '?', 'Any open payment link is closed. The client is not emailed.', 'Cancel order', function () { return act('cancelOrder', { orderId: id }, 'Order cancelled'); }, true); }, 'danger'));
+
+  var fact = function (k, v) { return v ? [h('dt', {}, k), h('dd', {}, v)] : null; };
+  open(who(c), h('div', {},
+    h('dl', { class: 'facts' },
+      fact('Order', id), fact('Status', status(o.status)), fact('Work', o.package + (o.period ? ', ' + month(o.period) : '')),
+      paidWork && fact('Total', cash(o.amount, o.currency)), paidWork && fact('Received', cash(o.received, o.currency)),
+      paidWork && o.balance > 0 && fact('Still owed', cash(o.balance, o.currency)),
+      fact('Delivered', o.delivered + ' of ' + work(o.quantity)),
+      fact('Client', c.name + '\n' + c.email), fact('Invoice', o.invoice_sent_at && day(o.invoice_sent_at) + (o.invoice_sent_to === 'Preview only' ? ', preview to you only' : '')),
+      o.link_status === 'open' && fact('Payment link', link(o.link_url, o.link_url)), fact('Notes', o.notes)),
+    h('div', { class: 'btns', style: 'margin-top:20px' }, acts),
+    pays.length > 0 && h('div', { class: 'section' }, h('h3', {}, 'Payments'), h('ul', { class: 'rows' }, pays.map(function (p) {
+      var refunded = p.kind === 'refund';
+      return h('li', {}, h('div', {}, h('div', {}, cash(p.amount, p.currency) + ' ' + (refunded ? 'refunded' : 'by ' + p.method)),
+        h('div', { class: 'small muted' }, day(p.date) + ', ' + (refunded ? p.reason : p.reference)),
+        !refunded && h('div', { class: 'small ' + (p.receipt_sent_at ? 'muted' : 'problem') }, !p.receipt_sent_at ? 'Receipt not sent yet' : p.receipt_no + (p.receipt_sent_to === 'Preview only' ? ', only you have this receipt' : ' sent to ' + p.receipt_sent_to))),
+        !refunded && btn(p.receipt_sent_to && p.receipt_sent_to !== 'Preview only' ? 'Resend receipt' : 'Send receipt', function () {
+          confirmBox('Send receipt', mailNote(c), 'Send receipt', function () { return act('resendReceipt', { paymentId: p.id }, function (r) { return r.preview ? 'Preview sent to you' : 'Receipt sent to ' + r.to; }); });
+        }, 'mini'));
+    }))),
+    dels.length > 0 && h('div', { class: 'section' }, h('h3', {}, 'Delivered ' + S.agency.units), h('ul', { class: 'rows' }, dels.map(function (d) {
+      return h('li', {}, h('div', {}, link(d.link, d.title) || d.title, h('div', { class: 'small muted' }, day(d.date))), removeBtn('Deliveries', d.id, d.title));
+    })))));
+}
+function mailNote(c) {
+  return isPreview() ? 'Emails to clients are off, so only you will receive this.' : 'This goes to ' + c.email + '.';
+}
+function invoice(o) {
+  var c = clientOf(o), due = o.received > 0 ? o.balance : Math.min(o.due_now || o.amount, o.amount);
+  var send = function (skip) {
+    return act('sendInvoice', { orderId: o.id, skipLink: skip }, function (r) { return r.preview ? 'Preview sent to you. The client has not been emailed.' : 'Invoice sent to ' + r.to; });
+  };
+  var f = form([], o.received > 0 ? 'Request balance' : 'Send invoice', function () { return send(false); }, {
+    intro: 'Asks for ' + cash(due, o.currency) + '. ' + mailNote(c),
+    onError: function (e) {
+      if (e.code !== 'LINK_FAILED' || f.querySelector('[data-skip]')) return;
+      var b = btn('Send without the payment link', function () { b.disabled = true; send(true).catch(function (err) { b.disabled = false; toast(err.message, true); }); });
+      b.setAttribute('data-skip', '');
+      f.querySelector('.btns').appendChild(b);
+    }
+  });
+  open(o.received > 0 ? 'Request balance' : 'Send invoice', f);
+}
+function rateField(currency, getDate) {
+  var el = field({ name: 'fxRate', label: base() + ' for 1 ' + currency + ' that day', type: 'number', min: 0, hint: 'Filled in from the daily rate. Change it if your bank used another.' });
+  el.hidden = currency === base();
+  el.currency = currency;
+  el.load = function () {
+    if (el.hidden || !getDate()) return;
+    call('fxRate', { date: getDate(), currency: el.currency }).then(function (r) { el.querySelector('input').value = r.rate || ''; }).catch(function () {});
+  };
+  return el;
+}
+function markPaid(o) {
+  var f, c = clientOf(o), rate = rateField(o.currency, function () { return f.elements.date.value; });
+  f = form([
+    [{ name: 'method', label: 'Paid by', options: S.payMethods, value: o.currency === base() ? S.payMethods[0] : 'Bank' }, { name: 'date', label: 'Date received', type: 'date', value: S.today, max: S.today, required: true, oninput: rate.load }],
+    { name: 'amount', label: 'Amount received (' + o.currency + ')', type: 'number', min: 0, value: o.received > 0 ? o.balance : Math.min(o.due_now || o.amount, o.amount), required: true, hint: cash(o.balance, o.currency) + ' is still owed in total' },
+    rate,
+    { name: 'reference', label: 'Transaction reference', required: true, hint: 'The payment id or UTR from your app or bank statement. For cash, write something like "cash 12 Dec"' }
+  ], 'Mark paid', function (d) {
+    d.orderId = o.id;
+    return act('markPaid', d, function (r) { return r.warning ? 'Payment saved' : 'Payment saved, receipt sent' + (isPreview() ? ' to you' : ''); });
+  }, { intro: 'Only mark it once the money is in your account. The receipt goes out straight away. ' + mailNote(c) });
+  open('Mark paid', f);
+  rate.load();
+}
+function refund(o) {
+  open('Refund ' + o.id, form([
+    [{ name: 'amount', label: 'Amount returned (' + o.currency + ')', type: 'number', min: 0, value: o.received, required: true }, { name: 'date', label: 'Date', type: 'date', value: S.today, max: S.today, required: true }],
+    { name: 'reason', label: 'Reason', required: true }
+  ], 'Record refund', function (d) { d.orderId = o.id; return act('refundOrder', d, 'Refund recorded'); },
+  { danger: true, intro: 'This only records the refund and closes the order. Send the money back yourself.' }));
+}
+function deliver(o) {
+  open('Log a delivery', form([
+    { name: 'title', label: 'What you delivered', required: true }, { name: 'link', label: 'Link (optional)', type: 'url', hint: 'Starts with https://' },
+    { name: 'date', label: 'Date delivered', type: 'date', value: S.today, max: S.today, required: true }
+  ], 'Save delivery', function (d) { d.orderId = o.id; return act('addDelivery', d, 'Delivery saved'); }));
+}
+function removeBtn(tab, id, label) {
+  return btn('Delete', function () {
+    confirmBox('Delete this entry?', label, 'Delete', function () { return act('deleteEntry', { tab: tab, id: id }, 'Deleted'); }, true);
+  }, 'mini');
+}
+
+// ---------- screens ----------
+
+function tracks() {
+  var c = S.funnel.counts, top = Math.max(1, c.Contacted);
+  return h('div', { class: 'tracks' }, STAGES.map(function (s) {
+    var n = c[s], w = n / top, part = s === 'Contacted' ? 'of ' + plural(c.Total, 'lead') : c.Contacted ? Math.round(n / c.Contacted * 100) + '% of contacted' : '';
+    return h('div', { class: 'track' }, h('span', {}, s === 'Meeting' ? 'Meetings' : s === 'Client' ? 'Clients' : s === 'Trial' ? 'Trials' : s),
+      h('button', { type: 'button', style: '--w:' + w, 'aria-label': s + ': ' + n + '. Show these leads', onclick: function () { leadFilter = { stage: s, q: '' }; go('Pipeline'); } },
+        h('span', { class: 'clip' + (n ? '' : ' zero') }), h('span', { class: 'count' }, n, part && h('span', {}, part))));
+  }));
+}
+function parts(o, show) {
+  var some = Object.keys(o).filter(function (c) { return o[c]; });
+  return (some.length ? some : [base()]).map(function (c) { return show(o[c], c); });
+}
+function owed() { return parts(S.money.owed, big).join(' + '); }
+
+function taskList() {
+  var soon = S.tasks.slice().sort(function (a, b) { return a.due < b.due ? -1 : 1; }).slice(0, 8);
+  return soon.length ? h('ul', { class: 'rows' }, soon.map(function (t) {
+    return h('li', {}, h('div', {}, t.title, h('div', { class: 'small ' + (t.due < S.today ? 'problem' : 'muted') }, (t.due === S.today ? 'Today' : day(t.due)) + (t.repeat ? ', ' + t.repeat : ''))),
+      btn('Done', function (e) { e.target.disabled = true; act('finishTask', { taskId: t.id }, 'Done').catch(function (err) { e.target.disabled = false; toast(err.message, true); }); }, 'mini'));
+  })) : h('p', { class: 'empty' }, 'No tasks.');
+}
+function newTask() {
+  open('Add task', form([{ name: 'title', label: 'What needs doing', required: true },
+    [{ name: 'due', label: 'On', type: 'date', value: S.today, required: true }, { name: 'repeat', label: 'Repeat', options: [{ value: '', label: 'Once' }, { value: 'daily', label: 'Every day' }, { value: 'weekly', label: 'Every week' }, { value: 'monthly', label: 'Every month' }] }]
+  ], 'Add task', function (d) { return act('addTask', d, 'Task added'); }));
+}
+function importBox() {
+  var file = h('input', { type: 'file', accept: '.csv,text/csv', required: true });
+  open('Import leads', form([h('label', {}, 'CSV file', file, h('span', { class: 'hint' }, 'The file the lead finder makes. Anyone already here is skipped.'))], 'Import', function () {
+    return file.files[0].text().then(function (csv) {
+      return act('importLeads', { csv: csv }, function (r) { return plural(r.added, 'lead') + ' added' + (r.repeats ? ', ' + r.repeats + ' already known' : '') + (r.bad ? ', ' + r.bad + ' skipped without a contact' : ''); });
+    });
+  }));
+}
+function approveAll() {
+  var list = waitingApproval();
+  confirmBox('Approve ' + plural(list.length, 'email') + '?', 'Only do this if you have read them. They go out on weekdays, up to ' + S.settings.daily_limit + ' a day, once outreach is switched on in Settings.', 'Approve all', function () {
+    return act('approveLeads', { ids: list.map(function (l) { return l.id; }) }, function (r) { return plural(r.done, 'email') + ' approved'; });
+  });
+}
+function waitingApproval() {
+  return S.leads.filter(function (l) { return l.status === 'New' && l.email && l.subject && l.body && l.approved !== 'yes' && !/[\[\]{}]/.test(l.subject + l.body); }); // a draft with a [bracket] left in it is not finished
+}
+function todo() {
+  var items = [];
+  S.leads.forEach(function (l) {
+    if (l.status === 'Needs you') items.push([l.business + ' needs your reply', l.reply || l.nextStep, 'Open', function () { showLead(l); }]);
+  });
+  S.payments.forEach(function (p) {
+    if (p.kind === 'payment' && !p.receipt_sent_at) items.push(['Receipt for ' + p.order_id + ' has not gone out', p.receipt_error, 'Open', function () { showOrder(p.order_id); }]);
+    else if (p.kind === 'payment' && p.mode === 'live' && p.receipt_sent_to === 'Preview only') items.push(['The client has no receipt for ' + p.order_id, 'Only you received the preview.', 'Open', function () { showOrder(p.order_id); }]);
+  });
+  S.leads.forEach(function (l) {
+    if (l.status === 'Sending') items.push([l.business + ': check your Sent folder', 'Sending stopped half way. Set the status by hand.', 'Open', function () { showLead(l); }]);
+  });
+  var ready = waitingApproval().length;
+  if (ready) items.push([plural(ready, 'email is', 'emails are') + ' waiting for your approval', 'Read them, then approve the ones that sound right.', 'Open', function () { leadFilter = { stage: 'approve', q: '' }; go('Pipeline'); }]);
+  S.renewals.forEach(function (id) {
+    var o = orderById(id);
+    items.push([who(clientOf(o)) + ': ' + month(o.period) + ' is ending', 'Renew the order for next month.', 'Open', function () { showOrder(id); }]);
+  });
+  S.orders.forEach(function (o) {
+    if (o.status === 'Draft') items.push([who(clientOf(o)) + ': invoice not sent', o.id + ', ' + cash(o.amount, o.currency), 'Open', function () { showOrder(o.id); }]);
+    if (o.status === 'Part-paid' && o.delivered >= o.quantity) items.push([who(clientOf(o)) + ' still owes ' + cash(o.balance, o.currency), 'Everything is delivered.', 'Open', function () { showOrder(o.id); }]);
+  });
+  return items;
+}
+// All time. Paise are kept here, so the parts always add up to the total.
+function revenue() {
+  var r = S.money.revenue, all = function (o) { return parts(o, function (n, c) { return whole(cash(n, c)); }).map(function (x, i) { return i ? [' + ', x] : x; }); };
+  var whole = function (text) { return h('span', { class: 'whole' + (text.length > 11 ? ' tight' : '') }, text); };
+  var fig = function (k, v, note, cls) { return h('div', { class: cls }, h('dt', {}, k), h('dd', {}, v), note && h('dd', { class: 'note' }, note)); };
+  // With foreign money still owed the two parts are in different money, so there is no honest bar to draw.
+  var mixed = Object.keys(r.total).some(function (c) { return c !== base() && r.total[c]; }), bar = !mixed && r.received >= 0 && r.total[base()] > 0;
+  return h('section', {},
+    h('dl', { class: 'money' }, fig('Total revenue', all(r.total), null, mixed ? 'lead long' : 'lead'), fig('Received', whole(cash(r.received)), null, bar && 'key got'), fig('To be received', all(r.toReceive), null, bar && 'key due'),
+      fig('Expenses', whole(cash(Math.round((r.expenses + r.fees) * 100) / 100)), r.fees > 0 && 'with ' + cash(r.fees) + ' payment fees'), fig('Left after expenses', whole(cash(r.left)))),
+    bar && h('div', { class: 'split', role: 'img', 'aria-label': Math.round(r.received / r.total[base()] * 100) + '% of the revenue has been received' },
+      r.received > 0 && h('span', { class: 'got', style: 'flex-grow:' + r.received }), r.toReceive[base()] > 0 && h('span', { class: 'due', style: 'flex-grow:' + r.toReceive[base()] })),
+    h('p', { class: 'hint', style: 'margin-top:10px' }, 'All orders and other income so far. A draft order counts once you send its invoice or mark a payment.'));
+}
+
+var screens = {
+  Home: function () {
+    var items = todo(), m = S.money.month;
+    var made = S.deliveries.filter(function (d) { return d.date.slice(0, 7) === m.month; }).length;
+    var fig = function (k, v, cls) { return h('div', { class: cls }, h('dt', {}, k), h('dd', {}, v)); };
+    return [
+      h('dl', { class: 'money' }, fig('Cash balance', big(S.money.cash), 'lead'), fig('Received this month', big(m.orders + m.other)), fig('Owed to you', owed()),
+        fig('Active clients', S.activeClients), fig(cap(S.agency.units) + ' delivered this month', made)),
+      h('section', { class: 'section panel' }, h('div', { class: 'head' }, h('h2', {}, 'Outreach')), tracks()),
+      h('div', { class: 'two' },
+        h('section', { class: 'section' }, h('h2', {}, 'Waiting for you'), items.length
+          ? h('ul', { class: 'rows', style: 'margin-top:12px' }, items.map(function (i) { return h('li', {}, h('div', {}, i[0], h('div', { class: 'small muted' }, i[1])), btn(i[2], i[3], 'mini')); }))
+          : h('p', { class: 'empty' }, 'Nothing right now. Replies that need you, unsent invoices and renewals show up here.')),
+        h('section', { class: 'section' }, h('div', { class: 'head' }, h('h2', {}, 'Tasks'), btn('Add task', newTask, 'mini')), taskList(), h('h2', { style: 'margin-top:30px' }, 'Next meetings'), S.meetings.length
+          ? h('ul', { class: 'rows', style: 'margin-top:12px' }, S.meetings.map(function (x) { return h('li', {}, h('div', {}, x.business, h('div', { class: 'small muted' }, day(x.when))), link(x.link, 'Join')); }))
+          : h('p', { class: 'empty' }, 'No meetings booked. Add the time on a lead when they say yes.'))),
+      h('section', { class: 'section' }, h('h2', {}, 'Recent activity'), S.log.length
+        ? h('ul', { class: 'rows', style: 'margin-top:12px' }, S.log.slice(0, 8).map(function (l) { return h('li', {}, h('div', {}, h('span', { class: l.type === 'Error' ? 'problem' : '' }, l.type + (l.ref ? ' ' + l.ref : '')), h('div', { class: 'small muted' }, l.message)), h('span', { class: 'small muted' }, day(l.at))); }))
+        : h('p', { class: 'empty' }, 'Invoices, payments and receipts are listed here as they happen.'))
+    ];
+  },
+
+  Pipeline: function () {
+    if (!S.leads.length) return [h('p', { class: 'empty' }, 'No leads yet. Import the CSV that the lead finder made.'), btn('Import leads', importBox, 'main')];
+    var body = h('tbody'), waiting = waitingApproval();
+    var draw = function () {
+      var min = STAGES.indexOf(leadFilter.stage), q = leadFilter.q.toLowerCase();
+      var list = S.leads.filter(function (l) {
+        if (leadFilter.stage === 'approve') { if (waiting.indexOf(l) < 0) return false; }
+        else if (leadFilter.stage === 'New' ? l.stage !== 'New' : min >= 0 && STAGES.indexOf(l.stage) < min) return false;
+        return !q || (l.business + ' ' + l.name + ' ' + l.niche + ' ' + l.area + ' ' + l.country + ' ' + l.status).toLowerCase().indexOf(q) >= 0;
+      });
+      body.replaceChildren.apply(body, list.length ? list.map(function (l) {
+        return h('tr', { class: 'pick', onclick: function () { showLead(l); } }, h('td', {}, h('button', { type: 'button', class: 'name' }, l.business), h('div', { class: 'small muted' }, l.priority ? l.priority + (l.name ? ', ' + l.name : '') : l.name)),
+          h('td', { class: 'wide' }, l.niche), h('td', { class: 'wide' }, l.area || l.country), h('td', {}, l.status, l.status === 'New' && l.approved === 'yes' && h('div', { class: 'small muted' }, 'approved')), h('td', { class: 'wide small muted' }, day(l.replyAt || l.sentAt)));
+      }) : [h('tr', {}, h('td', { colspan: 5, class: 'muted' }, 'No leads match.'))]);
+    };
+    draw();
+    return [
+      S.funnel.unmapped.length > 0 && h('p', { class: 'banner' }, 'New status in the Leads tab: ' + S.funnel.unmapped.join(', ') + '. Tell the OS which stage it belongs to in Settings.'),
+      h('section', { class: 'panel' }, tracks()),
+      h('section', { class: 'section' }, h('div', { class: 'filters' },
+        h('label', {}, 'Find a lead', h('input', { type: 'search', value: leadFilter.q, oninput: function (e) { leadFilter.q = e.target.value; draw(); } })),
+        field({ name: 'stage', label: 'Reached', value: leadFilter.stage, options: [{ value: '', label: 'All leads' }, { value: 'New', label: 'Not contacted yet' }, { value: 'approve', label: 'Emails to approve' }].concat(STAGES), oninput: function (e) { leadFilter.stage = e.target.value; draw(); } }), btn('Import leads', importBox), waiting.length > 0 && btn('Approve ' + waiting.length, approveAll)),
+      h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Business'), h('th', { class: 'wide' }, 'Niche'), h('th', { class: 'wide' }, 'Area'), h('th', {}, 'Status'), h('th', { class: 'wide' }, 'Last contact'))), body)))
+    ];
+  },
+
+  Orders: function () {
+    var groups = { 'Open': ['Draft', 'Invoiced', 'Part-paid', 'Trial'], 'Paid': ['Paid'], 'Closed': ['Cancelled', 'Refunded'], 'All': null };
+    var list = S.orders.filter(function (o) { return !groups[orderFilter] || groups[orderFilter].indexOf(o.status) >= 0 || (orderFilter === 'Open' && o.status === 'Paid' && o.delivered < o.quantity); });
+    if (!S.orders.length) return [h('p', { class: 'empty' }, 'No orders yet. When a client says yes, create their order here and send the invoice from it.'), btn('New order', function () { newOrder(); })];
+    return [
+      h('div', { class: 'filters' }, field({ name: 'f', label: 'Show', value: orderFilter, options: [{ value: 'Open', label: 'Open work and unpaid' }, 'Paid', { value: 'Closed', label: 'Cancelled and refunded' }, { value: 'All', label: 'All orders' }], oninput: function (e) { orderFilter = e.target.value; render(); } })),
+      list.length ? h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Client'), h('th', { class: 'wide' }, 'Work'), h('th', {}, 'Status'), h('th', { class: 'wide num' }, 'Delivered'), h('th', { class: 'num' }, 'Received'))),
+        h('tbody', {}, list.map(function (o) {
+          return h('tr', { class: 'pick', onclick: function () { showOrder(o.id); } }, h('td', {}, h('button', { type: 'button', class: 'name' }, who(clientOf(o))), h('div', { class: 'small muted' }, o.id)),
+            h('td', { class: 'wide' }, o.package, o.period && h('div', { class: 'small muted' }, month(o.period))), h('td', {}, status(o.status)),
+            h('td', { class: 'wide num' }, o.delivered + ' of ' + o.quantity), h('td', { class: 'num' }, o.type === 'Trial' ? 'Free' : [cash(o.received, o.currency), h('div', { class: 'small muted' }, 'of ' + cash(o.amount, o.currency))]));
+        })))) : h('p', { class: 'empty' }, 'No orders in this group.')
+    ];
+  },
+
+  Money: function () {
+    var ms = S.money.months, cell = function (n) { return h('td', { class: 'num' + (n < 0 ? ' neg' : '') }, cash(n, base(), true)); };
+    var sum = function (k) { return ms.reduce(function (a, m) { return a + m[k] * 100; }, 0) / 100; };
+    var line = function (label, k, sign, cls) { return h('tr', { class: cls }, h('td', {}, label), ms.map(function (m) { return cell(sign * m[k] || 0); }), ms.length > 1 && cell(sign * sum(k) || 0)); };
+    var entries = function (tab, list, label, amount) {
+      return list.length ? h('ul', { class: 'rows' }, list.map(function (r) { return h('li', {}, h('div', {}, label(r), h('div', { class: 'small muted' }, day(r.date) + (r.note ? ', ' + r.note : ''))), h('div', { class: 'side-actions' }, amount(r), removeBtn(tab, r.id, label(r) + ', ' + amount(r)))); })) : null;
+    };
+    return [
+      revenue(),
+      h('dl', { class: 'money more' }, [['Cash balance', big(S.money.cash)], ['Profit this month', big(S.money.month.profit)]].map(function (x) { return h('div', { class: x[2] }, h('dt', {}, x[0]), h('dd', {}, x[1])); })),
+      h('section', { class: 'section panel' }, h('div', { class: 'head' }, h('h2', {}, 'Cash flow'), h('div', { class: 'legend' }, h('span', { style: '--c:var(--in)' }, 'Money in'), h('span', { style: '--c:var(--out)' }, 'Money out'))), flowChart(ms.slice(-12)), h('h3', { style: 'margin:22px 0 8px' }, 'Balance at month end'), balanceChart(ms.slice(-12))),
+      h('section', { class: 'section' }, h('h2', { style: 'margin-bottom:10px' }, 'Profit and loss'), h('div', { class: 'scroll' }, h('table', {},
+        h('thead', {}, h('tr', {}, h('th', {}, ''), ms.map(function (m) { return h('th', { class: 'num' }, month(m.month)); }), ms.length > 1 && h('th', { class: 'num' }, 'Total'))),
+        h('tbody', {}, line('Orders', 'orders', 1), line('Other income', 'other', 1), line('Payment fees', 'fees', -1), line('Expenses', 'expenses', -1), line('Profit', 'profit', 1, 'total')))),
+        h('p', { class: 'hint', style: 'margin-top:10px' }, 'Money counts on the day it was paid.')),
+      h('div', { class: 'half' },
+        h('section', { class: 'section' }, h('div', { class: 'head' }, h('h2', {}, 'Expenses'), btn('Add expense', addExpense, 'mini')), entries('Expenses', S.expenses, function (e) { return e.category; }, function (e) { return cash(e.amount_base); }) || h('p', { class: 'empty' }, 'No expenses yet.')),
+        h('section', { class: 'section' }, h('div', { class: 'head' }, h('h2', {}, 'Other income'), btn('Add income', addIncome, 'mini')), entries('Other income', S.otherIncome, function (e) { return e.source; }, function (e) { return cash(e.in_base); }) || h('p', { class: 'empty' }, 'Add anything you earn that is not a client order.')))
+    ];
+  },
+
+  Settings: function () {
+    var s = S.settings, indian = S.agency.currencies.indexOf('INR') >= 0;
+    var box = function (title, note, body) { return h('section', { class: 'section panel' }, h('h2', {}, title), note && h('p', { class: 'muted', style: 'margin:4px 0 16px;max-width:70ch' }, note), body); };
+    var save = function (d) { return act('saveSettings', d, 'Settings saved'); };
+    var flip = function (key, val, title, text, label) { return function () { var d = {}; d[key] = val; confirmBox(title, text, label, function () { return save(d); }); }; };
+    var keyForm = function (mode) {
+      var name = mode === 'test' ? 'Test' : 'Live';
+      return form([{ name: 'keyId', label: name + ' key ID', hint: 'Starts with rzp_' + mode + '_', required: true }, { name: 'keySecret', label: name + ' key secret', type: 'password', required: true }], 'Save ' + mode + ' keys',
+        function (d) { d.mode = mode; return act('saveRazorpayKeys', d, name + ' keys work and are saved'); }, { intro: S.razorpay[mode] ? name + ' keys are saved. Enter new ones only to replace them.' : 'No ' + mode + ' keys yet.' });
+    };
+    return [
+      box('Mode', 'Test mode is for practice: clients are never emailed and test money stays out of your real numbers.', h('div', { class: 'form' },
+        h('p', {}, 'The OS is in ', h('b', {}, s.mode + ' mode'), '.'),
+        h('div', { class: 'btns' }, s.mode === 'test'
+          ? btn('Switch to live mode', flip('mode', 'live', 'Switch to live mode?', 'New orders will be real and count in your money. Clients are still not emailed until you turn that on separately.', 'Switch to live mode'))
+          : btn('Switch to test mode', flip('mode', 'test', 'Switch to test mode?', 'You will see test orders only. Your live orders are kept and payments on them are still checked.', 'Switch to test mode')),
+        btn('Clear test data', function () { confirmBox('Clear test data?', 'This deletes every test client, order, payment, delivery, income and expense. Leads and tasks stay. Live data stays. You cannot undo it here.', 'Delete test data', function () { return act('clearTestData', {}, function (r) { return plural(r.rows, 'test row') + ' deleted'; }); }, true); }, 'danger')))),
+      box('Emails to clients', s.send_to_clients === 'ON' ? 'On. Live invoices and receipts go straight to clients.' : 'Off. Every invoice and receipt comes to you as a preview.', s.send_to_clients === 'ON'
+        ? btn('Turn off emails to clients', flip('send_to_clients', 'OFF', 'Turn off emails to clients?', 'Invoices and receipts will come to you instead.', 'Turn off'))
+        : btn('Turn on emails to clients', flip('send_to_clients', 'ON', 'Turn on emails to clients?', 'From now on, live invoices and receipts go to real clients, and receipts go automatically. Check a preview invoice and receipt first.', 'Turn on'))),
+      box('Outreach emails', s.outreach === 'ON' ? 'On. Approved emails go out on weekdays, with two follow-ups. Replies come to you.' : 'Off. Nothing is sent to leads.', h('div', {},
+        form([
+          [{ name: 'postal_address', label: 'Your postal address', value: s.postal_address, hint: 'Goes under every email. Many countries require it' }, { name: 'daily_limit', label: 'Most emails in a day', type: 'number', step: 1, min: 1, value: s.daily_limit, hint: 'Up to 50. Start low, so Gmail trusts you' }],
+          [{ name: 'followup_1', label: 'Follow-up after 4 days', type: 'textarea', value: s.followup_1, hint: '{name} and {business} are filled in' }, { name: 'followup_2', label: 'Last follow-up, 3 days later', type: 'textarea', value: s.followup_2 }]
+        ], 'Save outreach', save),
+        h('div', { class: 'btns', style: 'margin-top:16px' }, s.outreach === 'ON'
+          ? btn('Turn off outreach', flip('outreach', 'OFF', 'Turn off outreach?', 'No more emails or follow-ups go to leads.', 'Turn off'))
+          : btn('Turn on outreach', flip('outreach', 'ON', 'Turn on outreach?', 'Approved emails start going to real people, up to ' + s.daily_limit + ' a day' + (s.mode === 'live' ? '.' : ', once the OS is also in live mode.'), 'Turn on'))))),
+      box('Morning email', s.morning_mail === 'ON' ? 'On. Around 7 every morning you get your tasks, replies, unpaid invoices and work due.' : 'Off.', btn(s.morning_mail === 'ON' ? 'Turn off' : 'Turn on', function () { save({ morning_mail: s.morning_mail === 'ON' ? 'OFF' : 'ON' }).catch(function (e) { toast(e.message, true); }); })),
+      box('How clients pay you', 'These details are printed on your invoices.', form([
+        [{ name: 'business_name', label: 'Business name', value: s.business_name, required: true }, { name: 'pay_link', label: 'Payment link', type: 'url', value: s.pay_link, hint: 'Your own PayPal.me, Stripe, Wise or similar link. Optional' }],
+        base() === 'INR' && field({ name: 'upi_id', label: 'UPI ID', value: s.upi_id, hint: 'The QR code is made for you, with the amount filled in' }),
+        [{ name: 'bank_details', label: 'Bank details', type: 'textarea', value: s.bank_details }, { name: 'bank_details_intl', label: 'Bank details for foreign clients', type: 'textarea', value: s.bank_details_intl, hint: 'Include SWIFT code' }]
+      ], 'Save payment details', save)),
+      indian && box('Razorpay', 'Keys are stored privately in your Google account and are never shown again.', h('div', { class: 'half' }, keyForm('test'), keyForm('live'))),
+      box('Opening balance', 'What you had on this date. Money dated earlier shows in profit and loss but not in the balance.', form([[{ name: 'opening_balance', label: 'Balance (' + base() + ')', type: 'number', value: s.opening_balance, required: true }, { name: 'opening_date', label: 'On', type: 'date', value: s.opening_date, required: true }]], 'Save opening balance', save)),
+      box('Lists', null, form([
+        [{ name: 'packages', label: 'Packages', type: 'textarea', value: s.packages, hint: 'One per line: name | ' + S.agency.units }, { name: 'expense_categories', label: 'Expense categories', type: 'textarea', value: s.expense_categories, hint: 'One per line' }],
+        { name: 'extra_stages', label: 'Extra lead statuses', type: 'textarea', value: s.extra_stages, hint: 'One per line: status = stage. Stages are New, Contacted, Replied, Meeting, Trial, Client.' }
+      ], 'Save lists', save)),
+      h('p', { class: 'section' }, link(S.sheetUrl, 'Open the data sheet'))
+    ];
+  }
+};
+
+function showLead(l) {
+  var fact = function (k, v) { return v ? [h('dt', {}, k), h('dd', {}, v)] : null; }, ig = (l.instagram || '').replace(/^https:\/\/(www\.)?/, '');
+  var isNew = l.status === 'New', run = function (name, d, done) { return function () { act(name, d, done).catch(function (e) { toast(e.message, true); }); }; };
+  open(l.business, h('div', {}, h('dl', { class: 'facts' }, fact('Status', l.status + (isNew && l.approved === 'yes' ? ', email approved' : '')), fact('Next step', l.nextStep), fact('They wrote', l.reply), fact('What we saw', l.saw),
+    fact('Email', l.email), fact('Phone', l.phone && h('a', { href: 'tel:' + l.phone.replace(/[^+\d]/g, '') }, l.phone)), fact('Website', link(l.website, l.website.replace(/^https?:\/\/(www\.)?/, '')) || l.website), fact('Instagram', link(l.instagram, ig)),
+    fact('Where', [l.area, l.country].filter(Boolean).join(', ')), fact('Niche', l.niche), fact('Meeting', l.meeting && day(l.meeting)), fact('First contact', l.sentAt && day(l.sentAt)), fact('Follow-up due', !l.replyAt && day(l.followupDue))),
+  h('div', { class: 'btns', style: 'margin-top:20px' }, btn('New order', function () { newOrder({ leadId: l.id }); }, 'main'), btn('Log free sample', function () { newOrder({ leadId: l.id, type: 'Trial' }); }),
+    isNew && l.body && l.approved !== 'yes' && btn('Approve email', run('approveLeads', { ids: [l.id] }, 'Email approved')),
+    isNew && l.approved === 'yes' && btn('Take back approval', run('approveLeads', { ids: [l.id], off: true }, 'Approval removed')),
+    l.body && btn('Send me a preview', run('previewOutreach', { leadId: l.id }, 'Preview sent to you'))),
+  h('div', { class: 'section' }, form([
+    [{ name: 'status', label: 'Status', value: l.status, options: (S.leadStatuses.indexOf(l.status) < 0 ? [l.status] : []).concat(S.leadStatuses) }, { name: 'meeting', label: 'Meeting', type: 'datetime-local', value: l.meeting.replace(' ', 'T') }],
+    [{ name: 'name', label: 'Person', value: l.name }, { name: 'email', label: 'Email', type: 'email', value: l.email }],
+    { name: 'meet_link', label: 'Meeting link', type: 'url', value: l.meetLink }
+  ].concat(isNew ? [{ name: 'subject', label: 'Email subject', value: l.subject }, { name: 'body', label: 'Email', type: 'textarea', value: l.body, hint: 'Your name, address and the opt-out line are added below it' }] : [])
+    .concat([{ name: 'next_step', label: 'Next step', value: l.nextStep }, { name: 'notes', label: 'Notes', type: 'textarea', value: l.notes }]), 'Save lead', function (d) { d.leadId = l.id; return act('updateLead', d, 'Lead saved'); }))));
+}
+function addExpense() {
+  var cats = S.settings.expense_categories.split('\n').map(function (c) { return c.trim(); }).filter(Boolean);
+  open('Add expense', form([[{ name: 'amount', label: 'Amount (' + base() + ')', type: 'number', min: 0, required: true }, { name: 'category', label: 'Category', options: cats.length ? cats : ['Other'] }],
+    { name: 'date', label: 'Date', type: 'date', value: S.today, max: S.today, required: true }, { name: 'note', label: 'Note' }], 'Add expense', function (d) { return act('addExpense', d, 'Expense added'); }));
+}
+function addIncome() {
+  var f, rate = rateField(base(), function () { return f.elements.date.value; });
+  f = form([[{ name: 'source', label: 'Source', options: ['Product sale', 'Consulting call', 'Other'] }, { name: 'date', label: 'Date', type: 'date', value: S.today, max: S.today, required: true, oninput: rate.load }],
+    [{ name: 'amount', label: 'Amount received', type: 'number', min: 0, required: true }, { name: 'currency', label: 'Currency', options: S.agency.currencies, oninput: function (e) { rate.currency = e.target.value; rate.firstChild.textContent = base() + ' for 1 ' + e.target.value + ' that day'; rate.hidden = e.target.value === base(); rate.load(); } }],
+    rate, { name: 'note', label: 'Note' }], 'Add income', function (d) { return act('addOtherIncome', d, 'Income added'); });
+  open('Add other income', f);
+}
+
+// ---------- charts ----------
+
+function ticks(max) {
+  var raw = Math.max(max, 1) / 3, p = Math.pow(10, Math.floor(Math.log10(raw))), step = [1, 2, 2.5, 5, 10].map(function (m) { return m * p; }).filter(function (s) { return s >= raw; })[0];
+  return step;
+}
+function short(n) {
+  var a = Math.abs(n), s = (n < 0 ? '−' : '') + sign();
+  if (base() !== 'INR' && a >= 1e6) return s + +(a / 1e6).toFixed(1) + 'M';
+  return base() === 'INR' && a >= 1e5 ? s + +(a / 1e5).toFixed(1) + 'L' : a >= 1e3 ? s + +(a / 1e3).toFixed(1) + 'k' : s + +a.toFixed(0);
+}
+function frame(ms, low, high, height) {
+  var W = innerWidth < 760 ? 360 : 760, L = 54, B = 24, T = 8, step = ticks(high - Math.min(0, low)), lo = Math.floor(Math.min(0, low) / step) * step, hi = Math.max(step, Math.ceil(high / step) * step);
+  var y = function (v) { return T + (hi - v) / (hi - lo) * (height - T - B); }, slot = (W - L) / ms.length;
+  var root = svg('svg', { viewBox: '0 0 ' + W + ' ' + height, class: 'chart', role: 'group' });
+  for (var v = lo; v <= hi + step / 2; v += step) {
+    root.appendChild(svg('line', { x1: L, x2: W, y1: y(v), y2: y(v), class: Math.abs(v) < step / 2 ? 'zero' : 'grid' }));
+    root.appendChild(svg('text', { x: L - 10, y: y(v) + 4, 'text-anchor': 'end' }, short(Math.abs(v) < step / 2 ? 0 : v)));
+  }
+  ms.forEach(function (m, i) { root.appendChild(svg('text', { x: L + slot * (i + .5), y: height - 5, 'text-anchor': 'middle' }, month(m.month).slice(0, 3))); });
+  return { root: root, y: y, x: function (i) { return L + slot * (i + .5); }, slot: slot, L: L, height: height, B: B, T: T };
+}
+function hits(f, ms, lines) {
+  ms.forEach(function (m, i) {
+    var rows = lines(m), r = svg('rect', { x: f.L + f.slot * i, y: f.T, width: f.slot, height: f.height - f.B - f.T, class: 'hit', tabindex: 0, role: 'img', 'aria-label': month(m.month) + ': ' + rows.map(function (x) { return x[1] + ' ' + x[0]; }).join(', ') });
+    var show = function (e) {
+      var t = $('tip'), b = r.getBoundingClientRect();
+      t.replaceChildren(h('div', { class: 'muted' }, month(m.month)), h('div', {}, rows.map(function (x) { return h('div', {}, h('b', {}, x[0]), h('span', { class: 'muted' }, x[1])); })));
+      t.hidden = false;
+      t.style.left = Math.max(8, Math.min((e.clientX || b.left + b.width / 2) + 14, innerWidth - t.offsetWidth - 8)) + 'px';
+      t.style.top = Math.max(8, (e.clientY || b.top + 20) - t.offsetHeight - 10) + 'px';
+    };
+    var hide = function () { $('tip').hidden = true; };
+    r.addEventListener('pointermove', show); r.addEventListener('focus', show); r.addEventListener('pointerleave', hide); r.addEventListener('blur', hide);
+    f.root.appendChild(r);
+  });
+  return f.root;
+}
+function flowChart(ms) {
+  var f = frame(ms, 0, Math.max.apply(null, ms.map(function (m) { return Math.max(m.cashIn, m.cashOut); })), 210), w = Math.min(24, f.slot / 3);
+  ms.forEach(function (m, i) {
+    [['cashIn', 'var(--in)', -w - 1], ['cashOut', 'var(--out)', 1]].forEach(function (b) {
+      var v = m[b[0]];
+      if (v <= 0) return;
+      var x = f.x(i) + b[2], top = f.y(v), base = f.y(0), r = Math.min(4, base - top);
+      f.root.appendChild(svg('path', { d: 'M' + x + ' ' + base + 'V' + (top + r) + 'q0 ' + -r + ' ' + r + ' ' + -r + 'h' + (w - 2 * r) + 'q' + r + ' 0 ' + r + ' ' + r + 'V' + base + 'Z', style: 'fill:' + b[1] }));
+    });
+  });
+  return hits(f, ms, function (m) { return [[cash(m.cashIn), 'money in'], [cash(m.cashOut), 'money out']]; });
+}
+function balanceChart(all) {
+  var ms = all.filter(function (m) { return m.balance !== null; });
+  if (!ms.length) return h('p', { class: 'empty' }, 'The balance starts from your opening date.');
+  var vals = ms.map(function (m) { return m.balance; }), f = frame(ms, Math.min.apply(null, vals), Math.max.apply(null, vals), 150);
+  f.root.appendChild(svg('polyline', { points: ms.map(function (m, i) { return f.x(i) + ',' + f.y(m.balance); }).join(' '), style: 'fill:none;stroke:var(--lilac);stroke-width:2;stroke-linejoin:round' }));
+  ms.forEach(function (m, i) { f.root.appendChild(svg('circle', { cx: f.x(i), cy: f.y(m.balance), r: 4, style: 'fill:var(--lilac);stroke:var(--solid);stroke-width:2' })); });
+  return hits(f, ms, function (m) { return [[cash(m.balance), 'balance']]; });
+}
+
+// ---------- frame ----------
+
+function go(v) { view = v; render(); scrollTo(0, 0); }
+
+function render() {
+  if (S.needsSetup) return setupScreen();
+  var titles = { Home: ['Today', day(S.today)], Pipeline: ['Pipeline', plural(S.funnel.counts.Total, 'lead')], Orders: ['Orders', 'From yes to delivered'], Money: ['Money', 'Everything in ' + base()], Settings: ['Settings', S.owner] };
+  var focused = document.activeElement && document.activeElement.getAttribute('data-nav');
+  $('app').replaceChildren(h('div', { class: 'shell' },
+    h('div', { class: 'side' }, h('div', { class: 'brand' }, S.agency.name),
+      h('nav', { class: 'nav', 'aria-label': 'Screens' }, VIEWS.map(function (v) { return h('button', { type: 'button', 'data-nav': v, 'aria-current': v === view && 'page', onclick: function () { go(v); } }, v); })),
+      h('div', { class: 'foot small muted' }, btn('Check payments now', function (e) {
+        var b = e.target; b.disabled = true;
+        call('checkNow').then(refresh).then(function () { toast('Payments checked'); }).catch(function (err) { b.disabled = false; toast(err.message, true); });
+      }, 'mini'), 'Runs by itself every 10 minutes')),
+    h('main', {}, h('header', { class: 'top' }, h('div', {}, h('h1', {}, titles[view][0]), h('p', {}, titles[view][1])), view !== 'Settings' && btn('New order', function () { newOrder(); }, 'main')),
+      S.settings.mode === 'test' && h('p', { class: 'banner' }, 'Test mode. Clients are never emailed, and these orders and payments are practice.'),
+      S.settings.mode === 'live' && S.settings.send_to_clients !== 'ON' && h('p', { class: 'banner' }, 'Emails to clients are off. Invoices and receipts come to you as previews.'),
+      S.leadsError && h('p', { class: 'banner error' }, S.leadsError), screens[view]())));
+  if (focused) { var el = document.querySelector('[data-nav="' + focused + '"]'); if (el) el.focus(); }
+}
+function setupScreen() {
+  $('app').replaceChildren(h('main', { style: 'max-width:620px;margin:12vh auto 0' }, h('h1', {}, 'Set up ' + S.agency.name),
+    h('p', { class: 'muted', style: 'margin:14px 0 24px' }, 'This creates one new Google Sheet for your leads, orders and money, and starts the timers for payments, replies and the morning email. It opens in test mode, so nothing can reach a client or a lead.'),
+    form([], 'Set up', function () { return call('setup').then(update); })));
+}
+function failScreen(e) {
+  $('app').replaceChildren(h('main', { style: 'max-width:620px;margin:12vh auto 0' }, h('h1', {}, 'The dashboard did not open'), h('p', { class: 'problem', style: 'margin:14px 0 24px' }, e.message), btn('Try again', start, 'main')));
+}
+function start() { refresh().catch(failScreen); }
+
+document.addEventListener('visibilitychange', function () {
+  if (!document.hidden && S && !$('dialog').open && Date.now() - loadedAt > 120000 && view !== 'Settings') refresh().catch(function () {});
+});
+start();
+})();
+</script>

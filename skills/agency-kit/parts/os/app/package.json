@@ -1,0 +1,7 @@
+{
+  "name": "agency-os",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Leads, outreach, orders, payments, receipts, tasks and money on Google Sheets + Apps Script",
+  "scripts": { "test": "node --test test/*.test.js", "preview": "node tools/dev-server.js" }
+}
